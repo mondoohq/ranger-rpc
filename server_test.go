@@ -272,7 +272,7 @@ func (scp *staticTokenClientPlugin) GetName() string {
 	return "Static Token Plugin"
 }
 
-func (scp *staticTokenClientPlugin) GetHeader(serialzed []byte) http.Header {
+func (scp *staticTokenClientPlugin) GetHeader(content []byte) http.Header {
 	header := make(http.Header)
 	header.Set("Authorization", fmt.Sprintf("Bearer %s", scp.token))
 	return header

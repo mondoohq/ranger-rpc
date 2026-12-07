@@ -25,5 +25,5 @@ func TestEcdsaSignMessage(t *testing.T) {
 	pk, err := PublicKeyFromCert(certificate)
 	require.NoError(t, err)
 	valid := VerifyMessage(pk, message, r, s)
-	assert.Equal(t, true, valid, "signature is valud")
+	assert.Equal(t, true, valid, "signature is valid")
 }

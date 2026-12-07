@@ -1,0 +1,25 @@
+# Configuration for crate-ci/typos (see .github/workflows/spell-check.yaml)
+# Docs: https://github.com/crate-ci/typos
+
+[files]
+extend-exclude = [
+  # Generated code
+  "*.pb.go",
+  "*.ranger.go",
+  "*.twirp.go",
+  # Test fixtures
+  "**/testdata/**",
+  # Dependency manifests (module paths / hashes, not prose)
+  "go.mod",
+  "go.sum",
+]
+
+[default]
+# PEM-encoded certificates and keys: base64, so any two letters in them can
+# look like a misspelled word.
+extend-ignore-re = ["(?s)-----BEGIN [A-Z ]+-----.*?-----END [A-Z ]+-----"]
+
+# Project-specific terms typos misflags. Each maps the word to itself so typos
+# treats it as correct.
+[default.extend-words]
+copywrite = "copywrite" # HashiCorp copywrite tool
