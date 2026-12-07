@@ -59,7 +59,7 @@ func TestGuardWithNoAuthorization(t *testing.T) {
 	assert.Equal(t, "", protoResp.Text, "get expected service response")
 }
 
-func TestGuardWithAllwaysAllow(t *testing.T) {
+func TestGuardWithAlwaysAllow(t *testing.T) {
 	server, err := createGuardServer([]authentication.Authenticator{defaultuser.New(user.Anonymous)}, []authorization.Authorizor{always.Allow()})
 	require.NoError(t, err)
 

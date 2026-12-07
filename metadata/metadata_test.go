@@ -45,12 +45,12 @@ func TestPairsMD(t *testing.T) {
 func TestCopy(t *testing.T) {
 	const key, val = "key", "val"
 	orig := Pairs(key, val)
-	cpy := orig.Copy()
-	if !reflect.DeepEqual(orig, cpy) {
-		t.Errorf("copied value not equal to the original, got %v, want %v", cpy, orig)
+	copied := orig.Copy()
+	if !reflect.DeepEqual(orig, copied) {
+		t.Errorf("copied value not equal to the original, got %v, want %v", copied, orig)
 	}
 	orig[key][0] = "foo"
-	if v := cpy[key][0]; v != val {
+	if v := copied[key][0]; v != val {
 		t.Errorf("change in original should not affect copy, got %q, want %q", v, val)
 	}
 }

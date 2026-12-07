@@ -154,10 +154,10 @@ func (fc *rangerc) renderService(renderOpts goServiceRenderOpts, index int) (str
 }
 
 // render a given go template
-func (fc *rangerc) render(tmplate *template.Template, data interface{}) (string, error) {
+func (fc *rangerc) render(tmpl *template.Template, data interface{}) (string, error) {
 	var buf bytes.Buffer
 	writer := bufio.NewWriter(&buf)
-	err := tmplate.Execute(writer, data)
+	err := tmpl.Execute(writer, data)
 	if err != nil {
 		return "", err
 	}

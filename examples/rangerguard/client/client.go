@@ -48,7 +48,7 @@ func main() {
 		log.Error().Err(err).Msg("could not create signer plugin")
 	}
 
-	log.Info().Msgf("start proto cLient")
+	log.Info().Msgf("start proto client")
 	protoClient, err := pb.NewHelloWorldClient("https://localhost:8443/hello/", &http.Client{Transport: tr}, plugin)
 	if err != nil {
 		log.Error().Err(err).Msg("could not create hello world client")
