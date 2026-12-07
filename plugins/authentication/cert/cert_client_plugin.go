@@ -37,11 +37,11 @@ func (cap *certAuthenticationClientPlugin) GetName() string {
 	return "Ranger Guard Signer Plugin"
 }
 
-func (cap *certAuthenticationClientPlugin) GetHeader(serialized []byte) http.Header {
+func (cap *certAuthenticationClientPlugin) GetHeader(content []byte) http.Header {
 	header := make(http.Header)
 
 	// generate jwt security header
-	signature := crypto.HashPayload(serialized)
+	signature := crypto.HashPayload(content)
 
 	bearer, err := cap.Sign(signature)
 	if err != nil {

@@ -22,7 +22,7 @@ func (scp *statictokenClientPlugin) GetName() string {
 	return "Ranger Guard Static Token Plugin"
 }
 
-func (scp *statictokenClientPlugin) GetHeader(serialized []byte) http.Header {
+func (scp *statictokenClientPlugin) GetHeader(content []byte) http.Header {
 	header := make(http.Header)
 	header.Set("Authorization", fmt.Sprintf("Bearer %s", scp.token))
 	return header
