@@ -1,1 +1,4 @@
 dist
+
+# xgrep scan results, written next to the code it scans
+.xgrep/
