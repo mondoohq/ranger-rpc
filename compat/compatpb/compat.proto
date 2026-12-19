@@ -1,0 +1,75 @@
+// Copyright Mondoo, Inc. 2026
+// SPDX-License-Identifier: MPL-2.0
+
+syntax = "proto3";
+
+// The package is qualified on purpose: ranger routes by the bare service name
+// (/CompatService/Echo), Connect by the full name
+// (/rangercompat.v1.CompatService/Echo), and the matrix has to see that gap.
+package rangercompat.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "go.mondoo.com/ranger-rpc/compat/compatpb";
+
+enum Color {
+  COLOR_UNSPECIFIED = 0;
+  COLOR_RED = 1;
+  COLOR_GREEN = 2;
+}
+
+message Inner {
+  string name = 1;
+  int64 value = 2;
+}
+
+// EchoRequest covers the field shapes whose encoding differs between codecs:
+// 64-bit integers (strings in JSON), bytes (base64), maps, oneofs, explicit
+// presence, enums, well-known types and multi-word names (snake_case vs
+// lowerCamelCase in JSON).
+message EchoRequest {
+  string text = 1;
+  int64 big_number = 2;
+  bytes blob = 3;
+  repeated string tags = 4;
+  map<string, Inner> children = 5;
+  Inner inner = 6;
+  oneof choice {
+    string choice_text = 7;
+    int32 choice_number = 8;
+  }
+  optional string maybe = 9;
+  Color color = 10;
+  google.protobuf.Timestamp created_at = 11;
+  // padding makes the message large on demand.
+  bytes padding = 12;
+  // echo_headers names request headers the server reports back.
+  repeated string echo_headers = 13;
+}
+
+message EchoResponse {
+  EchoRequest echo = 1;
+  // headers holds the values of echo_headers as the handler saw them in the
+  // ranger metadata of its context.
+  map<string, string> headers = 2;
+  // has_deadline reports whether the handler's context had a deadline.
+  bool has_deadline = 3;
+  // subject is the authenticated rangerguard user, if any.
+  string subject = 4;
+}
+
+message FailRequest {
+  // code is a gRPC/ranger status code (1..16).
+  int32 code = 1;
+  string message = 2;
+  // retry_after_ms, when set, attaches a google.rpc.RetryInfo detail.
+  int64 retry_after_ms = 3;
+}
+
+message Empty {}
+
+service CompatService {
+  rpc Echo(EchoRequest) returns (EchoResponse);
+  rpc Fail(FailRequest) returns (Empty);
+  rpc Nothing(Empty) returns (Empty);
+}

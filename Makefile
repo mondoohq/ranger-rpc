@@ -17,6 +17,19 @@ generate/examples:
 	go generate ./examples/swagger
 	go generate ./examples/rangerguard
 
+# ranger-rpc <-> Connect compatibility matrix (separate module: Connect v2 needs Go 1.26)
+.PHONY: generate/compat
+generate/compat:
+	cd compat && go generate ./compatpb
+
+.PHONY: test/compat
+test/compat:
+	cd compat && go test ./... && go vet ./...
+
+.PHONY: test/compat/update
+test/compat/update:
+	cd compat && go test -run TestMatrix -update .
+
 .PHONY: run/example/server
 run/example/server: install generate/examples
 	go run examples/pingpong/server/main.go
