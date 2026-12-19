@@ -55,6 +55,7 @@ func TestEngineSwitch(t *testing.T) {
 	rangerClient := clientKinds[0].build(env)
 	connectClient := newConnectCaller(env, env.http)
 	grpcClient := newConnectCaller(env, env.http, connecthttp.WithGRPC())
+	grpcWebClient := newConnectCaller(env, env.http, connecthttp.WithGRPCWeb())
 	ctx := context.Background()
 
 	const procedure = "/rangercompat.v1.CompatService/Fail"
@@ -94,7 +95,7 @@ func TestEngineSwitch(t *testing.T) {
 		for _, tc := range []struct {
 			client   caller
 			protocol rangerconnect.Protocol
-		}{{connectClient, rangerconnect.ProtocolConnect}, {grpcClient, rangerconnect.ProtocolGRPC}} {
+		}{{connectClient, rangerconnect.ProtocolConnect}, {grpcClient, rangerconnect.ProtocolGRPC}, {grpcWebClient, rangerconnect.ProtocolGRPCWeb}} {
 			call(tc.client)
 			obs := seen.take()
 			if len(obs) != 1 {

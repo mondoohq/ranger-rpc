@@ -79,18 +79,28 @@ const (
 	ProtocolGRPCWeb Protocol = "grpcweb"
 )
 
+// UnknownMethod stands for the method in Observation.Procedure when the
+// service has no such method.
+const UnknownMethod = "unknown"
+
 // Observation is one answered call, as the client received it.
 type Observation struct {
 	Engine   Engine
 	Protocol Protocol
 	// Procedure is the full procedure name, /<package>.<Service>/<Method>,
-	// whichever path the client called.
+	// whichever path the client called. A method that is not registered is
+	// reported as UnknownMethod, so the values are bounded.
 	Procedure string
 	// HTTPStatus is the response's HTTP status.
 	HTTPStatus int
 	// Code is the RPC status code the client read: from the error body for
-	// ranger and Connect, from grpc-status for gRPC. It is read the same
-	// way for both engines, so their answers compare directly.
+	// ranger and Connect, from the last frame for Connect streams, from
+	// grpc-status for gRPC and gRPC-Web. It is read the same way for both
+	// engines, so their answers compare directly.
+	//
+	// It is Unknown when the response does not say: a stream that was cut
+	// off, one whose last frame is compressed with anything but gzip, or a
+	// WebSocket (HTTPStatus 101).
 	Code     codes.Code
 	Duration time.Duration
 }
@@ -115,12 +125,14 @@ func protocolOf(r *http.Request) Protocol {
 // read the RPC code from. Error bodies are a status and a few details.
 const maxObservedErrorBody = 64 << 10
 
-// observingWriter passes the response through and keeps its status and,
-// for an error, the start of its body.
+// observingWriter passes the response through and keeps its status and what
+// says how the call ended: the start of an error's body, or the last frame of
+// an enveloped body.
 type observingWriter struct {
 	http.ResponseWriter
 	status int
 	body   bytes.Buffer
+	frames *frameScanner
 }
 
 func (w *observingWriter) WriteHeader(code int) {
@@ -134,7 +146,12 @@ func (w *observingWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	if w.status != http.StatusOK && w.body.Len() < maxObservedErrorBody {
+	if w.status == http.StatusOK {
+		if w.frames == nil {
+			w.frames = newFrameScanner(w.Header().Get("Content-Type"))
+		}
+		w.frames.scan(b)
+	} else if w.body.Len() < maxObservedErrorBody {
 		w.body.Write(b[:min(len(b), maxObservedErrorBody-w.body.Len())])
 	}
 	return w.ResponseWriter.Write(b)
@@ -157,7 +174,8 @@ func (w *observingWriter) result(protocol Protocol) (int, codes.Code) {
 	switch protocol {
 	case ProtocolGRPC, ProtocolGRPCWeb:
 		// gRPC answers 200 and puts the code in grpc-status: a header in a
-		// trailers-only response, else a trailer.
+		// trailers-only response, else a trailer. gRPC-Web sends its
+		// trailers as the last frame of the body.
 		hdr := w.Header()
 		for _, k := range []string{"Grpc-Status", http.TrailerPrefix + "Grpc-Status"} {
 			if v := hdr.Get(k); v != "" {
@@ -167,11 +185,14 @@ func (w *observingWriter) result(protocol Protocol) (int, codes.Code) {
 			}
 		}
 		if httpStatus == http.StatusOK {
-			return httpStatus, codes.Unknown
+			return httpStatus, grpcWebTrailerCode(w.lastFrame("Grpc-Encoding"))
 		}
 		return httpStatus, status.CodeFromHTTPStatus(httpStatus)
 	}
 	if httpStatus == http.StatusOK {
+		if strings.HasPrefix(w.Header().Get("Content-Type"), connectStreamPrefix) {
+			return httpStatus, endStreamCode(w.lastFrame("Connect-Content-Encoding"))
+		}
 		return httpStatus, codes.OK
 	}
 	if protocol == ProtocolRanger {
@@ -182,4 +203,13 @@ func (w *observingWriter) result(protocol Protocol) (int, codes.Code) {
 		return httpStatus, codes.Code(p.GetCode())
 	}
 	return httpStatus, status.CodeFromHTTPStatus(httpStatus)
+}
+
+// lastFrame returns the frame that ends an enveloped body, or nil. The header
+// named encodingHeader holds the frames' compression.
+func (w *observingWriter) lastFrame(encodingHeader string) []byte {
+	if w.frames == nil {
+		return nil
+	}
+	return w.frames.last(w.Header().Get(encodingHeader))
 }
