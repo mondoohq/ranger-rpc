@@ -75,8 +75,9 @@ func FromConnectError(err error) error {
 	return status.ErrorProto(p)
 }
 
-// StatusInterceptor converts the ranger status errors a handler returns into
-// Connect errors, so they reach every protocol with their code and details.
+// StatusInterceptor converts the ranger status errors of the handler and of
+// the interceptors that run inside it into Connect errors, so they reach every
+// protocol with their code and details. Put it outermost; NewServer does.
 // An error with a google.rpc.RetryInfo detail also sets the Retry-After
 // header, as ranger's server does, for proxies and plain HTTP clients.
 func StatusInterceptor() connect.ServerInterceptor {
@@ -119,12 +120,25 @@ func retryAfterSeconds(err error) (int64, bool) {
 }
 
 // NewServer returns a connect.Server for handlers written against ranger:
-// StatusInterceptor runs innermost, after the interceptors given.
+// ranger status errors reach the client with their code, message and details,
+// whether a handler or one of the interceptors returns them.
+//
+// The interceptors see a handler's error already converted, as a
+// *connect.Error; StatusInterceptor runs around them all.
 func NewServer(interceptors ...connect.ServerInterceptor) *connect.Server {
-	chain := make([]connect.ServerInterceptor, 0, len(interceptors)+1)
-	chain = append(chain, interceptors...)
+	chain := make([]connect.ServerInterceptor, 0, len(interceptors)+2)
 	chain = append(chain, StatusInterceptor())
+	chain = append(chain, interceptors...)
+	chain = append(chain, convertErrors)
 	return connect.NewServer(chain...)
+}
+
+// convertErrors is the part of StatusInterceptor that leaves the response
+// headers alone: an interceptor further out may still replace the error.
+func convertErrors(next connect.ServerFunc) connect.ServerFunc {
+	return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+		return ToConnectError(next(ctx, spec, stream))
+	}
 }
 
 // The Connect protocol's unary error body.

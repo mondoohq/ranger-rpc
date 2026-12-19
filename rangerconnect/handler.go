@@ -74,9 +74,8 @@ func WithLegacy(legacy http.Handler, selector EngineSelector) Option {
 	}
 }
 
-// WithObserver calls observer once for every call to a known procedure,
-// after it is answered, with the engine that served it and what the client
-// received. See NewOtelObserver for metrics.
+// WithObserver calls observer once for every call to a known service, after it
+// is answered, with the engine that served it and what the client received. See NewOtelObserver for metrics.
 func WithObserver(observer Observer) Option {
 	return func(c *handlerConfig) { c.observer = observer }
 }
@@ -97,6 +96,11 @@ func WithObserver(observer Observer) Option {
 // metadata, as ranger's own server does, so handler code that reads
 // metadata.FromIncomingContext works on both protocols.
 //
+// A service whose proto file declares no package has one path for both kinds
+// of client. There the request decides: ranger's content types select ranger,
+// and JSON, which both use, is ranger's unless the Connect-Protocol-Version
+// header is set, as Connect's generated clients do.
+//
 // Two services of server that share a bare name cannot both have a ranger
 // path; NewHandler returns an error, and they need handlers of their own,
 // mounted under different prefixes, as their ranger servers were.
@@ -112,6 +116,7 @@ func NewHandler(server *connect.Server, opts ...Option) (http.Handler, error) {
 	h := &handler{
 		rangerNames:  map[string]string{},
 		connectNames: map[string]struct{}{},
+		procedures:   map[string]struct{}{},
 		connectMux:   http.NewServeMux(),
 		rangerMux:    http.NewServeMux(),
 		cfg:          cfg,
@@ -122,6 +127,7 @@ func NewHandler(server *connect.Server, opts ...Option) (http.Handler, error) {
 			continue
 		}
 		h.connectNames[full] = struct{}{}
+		h.procedures[spec.Procedure] = struct{}{}
 		if spec.StreamType != connect.StreamTypeUnary {
 			// ranger has no streaming; the method stays Connect-only.
 			continue
@@ -145,9 +151,11 @@ type handler struct {
 	// rangerNames maps a service's bare name to its full name.
 	rangerNames  map[string]string
 	connectNames map[string]struct{}
-	connectMux   *http.ServeMux
-	rangerMux    *http.ServeMux
-	cfg          handlerConfig
+	// procedures holds the registered procedures, /<full name>/<method>.
+	procedures map[string]struct{}
+	connectMux *http.ServeMux
+	rangerMux  *http.ServeMux
+	cfg        handlerConfig
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -163,14 +171,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	full, isRanger := h.rangerNames[service]
 	_, isConnect := h.connectNames[service]
 	switch {
-	case isConnect && h.cfg.connectPaths:
-		obs = Observation{Engine: EngineConnect, Protocol: protocolOf(r), Procedure: "/" + service + "/" + method}
+	case isConnect && h.cfg.connectPaths && !(isRanger && isRangerRequest(r)):
+		obs = Observation{Engine: EngineConnect, Protocol: protocolOf(r), Procedure: h.procedureLabel(service, method)}
 	case isRanger:
 		engine := EngineConnect
 		if h.cfg.legacy != nil {
 			engine = h.cfg.selector(r)
 		}
-		obs = Observation{Engine: engine, Protocol: ProtocolRanger, Procedure: "/" + full + "/" + method}
+		obs = Observation{Engine: engine, Protocol: ProtocolRanger, Procedure: h.procedureLabel(full, method)}
 	default:
 		ranger.HttpError(span, w, r, status.Error(codes.NotFound, r.URL.Path+" is not available"))
 		return
@@ -210,6 +218,36 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.serveRanger(w, r, span, full, method)
+}
+
+// procedureLabel names a procedure for the observer. The method comes from
+// the URL, so one that is not registered is reported as UnknownMethod: a
+// client must not be able to create metric series.
+func (h *handler) procedureLabel(full, method string) string {
+	procedure := "/" + full + "/" + method
+	if _, ok := h.procedures[procedure]; !ok {
+		return "/" + full + "/" + UnknownMethod
+	}
+	return procedure
+}
+
+// isRangerRequest tells a ranger call from a Connect, gRPC or gRPC-Web call
+// on a path that serves both.
+func isRangerRequest(r *http.Request) bool {
+	if r.Header.Get("Connect-Protocol-Version") != "" || r.Header.Get("Upgrade") != "" {
+		return false
+	}
+	if r.Method == http.MethodGet && r.URL.Query().Has("encoding") {
+		// A Connect GET carries its codec and message in the query.
+		return false
+	}
+	if _, ok := rangerContentType(r.Header.Get("Content-Type")); !ok {
+		return false
+	}
+	// ranger's server also reads application/grpc+proto, which is a gRPC
+	// content type. gRPC clients must send "TE: trailers".
+	return protocolOf(r) != ProtocolGRPC ||
+		!strings.Contains(strings.ToLower(r.Header.Get("Te")), "trailers")
 }
 
 // serveRanger serves one ranger call through the Connect handler: the path

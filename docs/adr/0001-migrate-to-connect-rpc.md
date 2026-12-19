@@ -95,6 +95,9 @@ We migrate to Connect RPC v2, keeping every proto file as it is.
 - ranger-rpc depends on Connect v2 while the migration runs.
 - Each migrated service must set a message size limit on purpose: Connect
   refuses messages over 4 MiB by default, and ranger-rpc had no limit.
+- A service whose proto file declares no package has the same path in both
+  protocols. The bridge tells its clients apart by content type, and takes
+  JSON without a `Connect-Protocol-Version` header for ranger-rpc.
 - Services that share a bare name in different packages cannot share a
   bridge, just as they could not share a ranger-rpc mux; they keep separate
   mounts.

@@ -26,7 +26,7 @@
 // ranger at the ranger paths. A handler written against ranger's generated
 // interface is already a Connect v2 handler, since the method shapes match;
 // NewServer adds the interceptor that turns the ranger status errors those
-// handlers return into Connect errors.
+// handlers and their interceptors return into Connect errors.
 //
 // Client side, PluginHTTPClient runs ranger ClientPlugins (bearer tokens,
 // request signing) under a Connect client, RangerWire makes a Connect client
