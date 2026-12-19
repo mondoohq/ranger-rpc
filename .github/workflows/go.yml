@@ -34,3 +34,9 @@ jobs:
 
     - name: Vet
       run: go vet -v ./...
+
+    - name: ranger-rpc / Connect compatibility matrix
+      working-directory: compat
+      run: |
+        go vet ./...
+        go test ./...
