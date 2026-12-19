@@ -1,6 +1,6 @@
 module go.mondoo.com/ranger-rpc
 
-go 1.25.0
+go 1.26.0
 
 require (
 	github.com/cockroachdb/errors v1.14.0
