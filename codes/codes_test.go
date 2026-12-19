@@ -63,6 +63,14 @@ func TestUnmarshalJSON_UnknownInput(t *testing.T) {
 	}
 }
 
+func TestUnmarshalJSON_OutOfRange(t *testing.T) {
+	var got Code
+	err := got.UnmarshalJSON([]byte("99"))
+	if err == nil || err.Error() != "invalid code: 99" {
+		t.Errorf(`got.UnmarshalJSON("99") = %v; want "invalid code: 99"`, err)
+	}
+}
+
 func TestUnmarshalJSON_MarshalUnmarshal(t *testing.T) {
 	for i := 0; i < _maxCode; i++ {
 		var cUnMarshaled Code
