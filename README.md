@@ -11,46 +11,21 @@ Ranger RPC is a simple and fast proto-based RPC framework
 
 ## Migrating to Connect RPC
 
-The [`rangerconnect`](rangerconnect) package serves a Connect v2 service to
-ranger clients and Connect, gRPC and gRPC-Web clients from one handler.
-Mount it where the ranger server was mounted, behind the same middleware:
+**[The migration guide](docs/migrating-to-connect.md) shows the code changes**
+for servers, clients and handlers. In short:
 
-```go
-srv := rangerconnect.NewServer() // turns ranger status errors into Connect errors
-scanconnect.RegisterScanHandler(srv, impl)
+1. Generate Connect code from the same proto files, next to the ranger code.
+2. Mount the service through [`rangerconnect`](rangerconnect). One handler
+   answers ranger clients as before, and Connect, gRPC and gRPC-Web clients
+   too. A runtime flag picks the engine, so it rolls out and back without a
+   deploy.
+3. Move clients to the generated Connect clients.
+4. Rewrite handlers to Connect's errors and headers, and remove the ranger
+   code.
 
-var engine rangerconnect.Toggle // starts on the ranger engine
-observe, err := rangerconnect.NewOtelObserver(otel.Meter("api"))
-if err != nil {
-	return err
-}
-
-h, err := rangerconnect.NewHandler(srv,
-	// keep the ranger server and pick the engine per call, from a feature flag
-	rangerconnect.WithLegacy(scan.NewScanServer(impl), engine.Select),
-	// count calls by engine, protocol, method and code
-	rangerconnect.WithObserver(observe),
-	// Connect allows 4 MiB by default; ranger had no limit
-	rangerconnect.WithHTTPOptions(connecthttp.WithReadMaxBytes(32<<20)),
-)
-if err != nil {
-	return err
-}
-mux.Handle("/Scan/", h)                   // ranger clients
-mux.Handle("/cnspec.v1.Scan/", h)         // Connect, gRPC and gRPC-Web clients
-
-engine.Set(rangerconnect.EngineConnect)   // roll forward; Set(EngineRanger) rolls back
-```
-
-`rangerconnect.Percentage` rolls the Connect engine out to a share of calls,
-and any `func(*http.Request) rangerconnect.Engine` can decide per user or
-organization. On the client side, `PluginHTTPClient` runs ranger client
-plugins under a Connect client, `FromConnectError` keeps `status.Code(err)`
-working, and `RangerWire` lets a Connect client call a server that only speaks
-ranger.
-
-[`compat/MATRIX.md`](compat/MATRIX.md) shows what works for each kind of
-client against each kind of server. `make test/compat` runs it.
+Clients in the field need no change. [`compat/`](compat) tests that: it runs
+[every kind of client against every kind of server](compat/MATRIX.md), and
+compares raw responses of the ranger server and the bridge.
 
 ## Design Goals
 

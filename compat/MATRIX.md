@@ -23,7 +23,7 @@ with the service mounted under `/api/` and one implementation behind all servers
 |---|---|
 | `ranger` | ranger-rpc generated server (today's servers) |
 | `connect` | stock Connect v2 handler, same implementation, no adapter |
-| `bridge` | Connect v2 handler behind rangerconnect.NewHandler (proposed), read limit raised to 32 MiB |
+| `bridge` | Connect v2 handler behind rangerconnect.NewHandler (proposed), no options set |
 | `switch` | the bridge with the ranger server behind it (rangerconnect.WithLegacy), flag set to the ranger engine |
 
 ## Scenarios
@@ -96,7 +96,7 @@ stock Connect v2 handler, same implementation, no adapter.
 
 ## Server: `bridge`
 
-Connect v2 handler behind rangerconnect.NewHandler (proposed), read limit raised to 32 MiB.
+Connect v2 handler behind rangerconnect.NewHandler (proposed), no options set.
 
 | scenario | `ranger` | `ranger-json` | `connect` | `connect-json` | `grpc` | `connect+wire` |
 |---|---|---|---|---|---|---|

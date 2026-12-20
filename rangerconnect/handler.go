@@ -5,8 +5,8 @@ package rangerconnect
 
 import (
 	"bytes"
+	"context"
 	"fmt"
-	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -34,8 +34,12 @@ type handlerConfig struct {
 }
 
 // WithHTTPOptions adds connecthttp options to both mounts: read limits,
-// compression, interceptors' companions. On the ranger mount, the ranger
-// codecs are applied after them and always win.
+// compression. On the ranger mount, the ranger codecs are applied after them
+// and always win, and responses are never compressed, as ranger's were not.
+//
+// The Connect paths refuse messages over 4 MiB unless connecthttp's
+// WithReadMaxBytes says otherwise. The ranger paths have no limit, as ranger
+// has none, until WithReadMaxBytes sets one, which then applies to both.
 func WithHTTPOptions(options ...connecthttp.Option) Option {
 	return func(c *handlerConfig) { c.httpOptions = append(c.httpOptions, options...) }
 }
@@ -92,6 +96,10 @@ func WithObserver(observer Observer) Option {
 // the same middleware (rangerguard, CORS, http.StripPrefix): to those, a
 // ranger call looks exactly as it did.
 //
+// A ranger call is answered as ranger's server answers it, whatever the caller
+// sends; the exception is a body that does not parse, which is the caller's
+// error (InvalidArgument) here and was the server's (Unknown) there.
+//
 // By default every request's headers are put into the context as ranger
 // metadata, as ranger's own server does, so handler code that reads
 // metadata.FromIncomingContext works on both protocols.
@@ -141,7 +149,9 @@ func NewHandler(server *connect.Server, opts ...Option) (http.Handler, error) {
 
 	connecthttp.Mount(h.connectMux, server, cfg.httpOptions...)
 
-	rangerOptions := append([]connecthttp.Option{}, cfg.httpOptions...)
+	// ranger has no size limit, and clients in the field may rely on that.
+	// An explicit limit in cfg.httpOptions still applies.
+	rangerOptions := append([]connecthttp.Option{connecthttp.WithReadMaxBytes(0)}, cfg.httpOptions...)
 	rangerOptions = append(rangerOptions, connecthttp.WithCodecs(rangerCodecs()...))
 	connecthttp.Mount(h.rangerMux, server, rangerOptions...)
 	return h, nil
@@ -241,7 +251,7 @@ func isRangerRequest(r *http.Request) bool {
 		// A Connect GET carries its codec and message in the query.
 		return false
 	}
-	if _, ok := rangerContentType(r.Header.Get("Content-Type")); !ok {
+	if !isRangerContentType(r.Header.Get("Content-Type")) {
 		return false
 	}
 	// ranger's server also reads application/grpc+proto, which is a gRPC
@@ -250,68 +260,85 @@ func isRangerRequest(r *http.Request) bool {
 		!strings.Contains(strings.ToLower(r.Header.Get("Te")), "trailers")
 }
 
+// rangerCallKey marks the context of a call on a ranger path.
+type rangerCallKey struct{}
+
+func isRangerCall(ctx context.Context) bool { return ctx.Value(rangerCallKey{}) != nil }
+
 // serveRanger serves one ranger call through the Connect handler: the path
-// and content type are mapped in, the error body is mapped out.
+// and content type are mapped in, the content type and error body are mapped
+// out. r itself is left alone; HttpError reads ranger's own headers from it.
 func (h *handler) serveRanger(w http.ResponseWriter, r *http.Request, span trace.Span, full, method string) {
-	contentType, ok := rangerContentType(r.Header.Get("Content-Type"))
-	if !ok {
+	contentType := r.Header.Get("Content-Type")
+	if !isRangerContentType(contentType) {
 		ranger.HttpError(span, w, r, status.Error(codes.InvalidArgument,
-			fmt.Sprintf("unexpected content-type: %q", r.Header.Get("Content-Type"))))
+			fmt.Sprintf("unexpected content-type: %q", contentType)))
+		return
+	}
+	procedure := "/" + full + "/" + method
+	if _, ok := h.procedures[procedure]; !ok {
+		// Connect would answer Unimplemented. Clients that fall back when a
+		// server lacks a method look for ranger's NotFound.
+		ranger.HttpError(span, w, r, status.Error(codes.NotFound, "method not defined"))
 		return
 	}
 
-	inner := r.Clone(r.Context())
-	inner.URL.Path = "/" + full + "/" + method
+	codec := rangerCodecFor(contentType, r.Header.Get("Accept"))
+	inner := r.Clone(context.WithValue(r.Context(), rangerCallKey{}, true))
+	// ranger does not look at the HTTP method; Connect accepts POST only.
+	inner.Method = http.MethodPost
+	inner.URL.Path = procedure
 	inner.URL.RawPath = ""
-	inner.Header.Set("Content-Type", contentType)
-	// ranger answers in the request's encoding; so does Connect. Error
-	// bodies follow the same rule, through the normalized content type.
-	inner.Header.Del("Accept")
+	inner.Header.Set("Content-Type", "application/"+codec.Name())
+	// These mean nothing to ranger, so a caller may send anything in them.
+	// The handler still sees them in ranger's metadata.
+	for _, k := range []string{"Accept", "Accept-Encoding", "Content-Encoding", "Connect-Timeout-Ms"} {
+		inner.Header.Del(k)
+	}
+	// Satisfies connecthttp.WithRequireConnectProtocolHeader.
+	inner.Header.Set("Connect-Protocol-Version", "1")
 
-	rw := &rangerResponseWriter{ResponseWriter: w}
+	rw := &rangerResponseWriter{ResponseWriter: w, contentType: codec.responseContentType()}
 	h.rangerMux.ServeHTTP(rw, inner)
-	if rw.status == 0 || rw.status == http.StatusOK {
+	if rw.status == 0 {
+		// An empty message: nothing was written, so set the headers now.
+		rw.WriteHeader(http.StatusOK)
+	}
+	if rw.status == http.StatusOK {
 		return
 	}
 
 	// An error: re-encode it the way ranger's server does.
 	p, ok := statusFromWireError(rw.body.Bytes())
 	if !ok {
-		// Connect's mux and handler answer some refusals with no body:
-		// 404 for a method the service lacks, 405, 415.
-		code := status.CodeFromHTTPStatus(rw.status)
-		msg := http.StatusText(rw.status)
-		if rw.status == http.StatusNotFound {
-			code, msg = codes.NotFound, "method not defined"
-		}
-		p = &spb.Status{Code: int32(code), Message: msg}
+		p = &spb.Status{Code: int32(status.CodeFromHTTPStatus(rw.status)), Message: http.StatusText(rw.status)}
 	}
 	hdr := w.Header()
-	for _, k := range []string{"Content-Encoding", "Content-Length", "Accept-Post", "Allow"} {
+	for _, k := range []string{"Accept-Encoding", "Content-Encoding", "Content-Length", "Accept-Post", "Allow"} {
 		hdr.Del(k)
 	}
-	ranger.HttpError(span, w, inner, status.ErrorProto(p))
+	ranger.HttpError(span, w, r, status.ErrorProto(p))
 }
 
-// rangerContentType maps the content types ranger's server accepts onto the
-// ranger codecs' content types. ranger's generated server reads a body with
-// no content type as JSON, and so does this.
-func rangerContentType(ct string) (string, bool) {
-	if ct == "" {
-		return "application/json", true
+// isRangerContentType reports whether ranger's server accepts a request with
+// this content type. It ignores case and parameters, and accepts none at all.
+func isRangerContentType(contentType string) bool {
+	if contentType == "" {
+		return true
 	}
-	mt, _, err := mime.ParseMediaType(ct)
-	if err != nil {
-		return "", false
-	}
-	switch mt {
+	mt, _, _ := strings.Cut(contentType, ";")
+	mt = strings.TrimSpace(strings.ToLower(mt))
+	return mt == ranger.ContentTypeJson || isRangerProto(mt)
+}
+
+// isRangerProto reports whether ranger's server reads or writes protobuf for
+// this exact Content-Type or Accept value; for any other, it is JSON.
+func isRangerProto(value string) bool {
+	switch value {
 	case ranger.ContentTypeProtobuf, ranger.ContentTypeOctetProtobuf, ranger.ContentTypeGrpcProtobuf:
-		return "application/" + codecNameRangerProto, true
-	case ranger.ContentTypeJson:
-		return "application/json", true
-	default:
-		return "", false
+		return true
 	}
+	return false
 }
 
 // splitProcedure splits /<service>/<method>.
@@ -324,12 +351,14 @@ func splitProcedure(path string) (service, method string, ok bool) {
 	return service, method, true
 }
 
-// rangerResponseWriter passes a successful response through and holds back
-// an error response, so it can be rewritten in ranger's format.
+// rangerResponseWriter passes a successful response through under
+// contentType, and holds back an error response, so it can be rewritten in
+// ranger's format.
 type rangerResponseWriter struct {
 	http.ResponseWriter
-	status int
-	body   bytes.Buffer
+	contentType string
+	status      int
+	body        bytes.Buffer
 }
 
 func (w *rangerResponseWriter) WriteHeader(code int) {
@@ -338,6 +367,8 @@ func (w *rangerResponseWriter) WriteHeader(code int) {
 	}
 	w.status = code
 	if code == http.StatusOK {
+		w.Header().Set("Content-Type", w.contentType)
+		w.Header().Del("Accept-Encoding")
 		w.ResponseWriter.WriteHeader(code)
 	}
 }

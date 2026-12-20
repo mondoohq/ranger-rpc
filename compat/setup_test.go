@@ -122,13 +122,11 @@ var serverKinds = []serverKind{
 	},
 	{
 		name: "bridge",
-		desc: "Connect v2 handler behind rangerconnect.NewHandler (proposed), read limit raised to 32 MiB",
+		desc: "Connect v2 handler behind rangerconnect.NewHandler (proposed), no options set",
 		handler: func() http.Handler {
 			srv := rangerconnect.NewServer()
 			compatpbconnect.RegisterCompatServiceHandler(srv, service{})
-			// Connect refuses messages over 4 MiB by default; ranger had no
-			// limit. A migrated service has to pick one deliberately.
-			h, err := rangerconnect.NewHandler(srv, rangerconnect.WithHTTPOptions(connecthttp.WithReadMaxBytes(32<<20)))
+			h, err := rangerconnect.NewHandler(srv)
 			if err != nil {
 				panic(err)
 			}
@@ -142,7 +140,6 @@ var serverKinds = []serverKind{
 			srv := rangerconnect.NewServer()
 			compatpbconnect.RegisterCompatServiceHandler(srv, service{})
 			h, err := rangerconnect.NewHandler(srv,
-				rangerconnect.WithHTTPOptions(connecthttp.WithReadMaxBytes(32<<20)),
 				rangerconnect.WithLegacy(compatpb.NewCompatServiceServer(service{}), rangerconnect.Fixed(rangerconnect.EngineRanger)))
 			if err != nil {
 				panic(err)

@@ -77,6 +77,9 @@ We migrate to Connect RPC v2, keeping every proto file as it is.
 
 ## Migration plan
 
+[Migrating to Connect RPC](../migrating-to-connect.md) describes the code
+changes for each phase.
+
 | Phase | What changes | Gate to the next phase |
 | --- | --- | --- |
 | 0. Tooling | ranger-rpc requires Go 1.26 and ships `rangerconnect`; Connect code is generated next to ranger-rpc code from the same protos; the matrix runs in CI | Matrix passes in CI |
@@ -93,8 +96,9 @@ We migrate to Connect RPC v2, keeping every proto file as it is.
 - Modules that import ranger-rpc must build with Go 1.26, which Connect v2
   requires.
 - ranger-rpc depends on Connect v2 while the migration runs.
-- Each migrated service must set a message size limit on purpose: Connect
-  refuses messages over 4 MiB by default, and ranger-rpc had no limit.
+- The ranger paths keep having no message size limit, so that no client
+  breaks. The Connect paths have Connect's default of 4 MiB. A service that
+  sets a limit sets it for both.
 - A service whose proto file declares no package has the same path in both
   protocols. The bridge tells its clients apart by content type, and takes
   JSON without a `Connect-Protocol-Version` header for ranger-rpc.
@@ -103,10 +107,10 @@ We migrate to Connect RPC v2, keeping every proto file as it is.
   mounts.
 - Until clients move, deadlines still do not reach handlers: ranger-rpc
   clients do not send them.
-- ranger-rpc answers JSON to a protobuf request that sends
-  `Accept: application/json`; the bridge answers in the request's encoding.
-  No client is known to rely on this; access logs should confirm it before
-  Phase 1.
+- A raw HTTP caller gets the same answer from both engines: `TestWireParity`
+  compares them request by request. The one deliberate difference is a body
+  that does not parse, which now fails with HTTP 400 `InvalidArgument`
+  instead of HTTP 500 `Unknown`.
 
 ## Alternatives considered
 

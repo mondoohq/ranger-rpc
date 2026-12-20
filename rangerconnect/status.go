@@ -33,19 +33,40 @@ func ToConnectError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var ce *connect.Error
-	if errors.As(err, &ce) {
+	if isConnectError(err) {
 		return err
 	}
 	var gs grpcStatus
 	if !errors.As(err, &gs) {
 		return err
 	}
-	st := gs.GRPCStatus()
+	return connectErrorFromStatus(gs.GRPCStatus(), err)
+}
+
+// isConnectError reports whether err is a *connect.Error, wrapped or not. A
+// *connect.Error that is only the cause of a ranger status error, as in
+// FromConnectError's result, does not count.
+func isConnectError(err error) bool {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if _, ok := e.(*connect.Error); ok {
+			return true
+		}
+		if _, ok := e.(grpcStatus); ok {
+			return false
+		}
+	}
+	// err may be joined from several.
+	var ce *connect.Error
+	return errors.As(err, &ce)
+}
+
+// connectErrorFromStatus returns st as a *connect.Error caused by err, or err
+// if st is no error.
+func connectErrorFromStatus(st *status.Status, err error) error {
 	if st == nil || st.Code() == codes.OK {
 		return err
 	}
-	ce = connect.NewError(connect.Code(st.Code()), st.Message()).WithCause(err)
+	ce := connect.NewError(connect.Code(st.Code()), st.Message()).WithCause(err)
 	for _, detail := range st.Proto().GetDetails() {
 		d, derr := connectproto.NewErrorDetail(detail)
 		if derr != nil {
@@ -58,8 +79,12 @@ func ToConnectError(err error) error {
 
 // FromConnectError converts a *connect.Error, wrapped or not, into a ranger
 // status error with the same code, message and details, so code that checks
-// status.Code(err) keeps working on a Connect client. Other errors pass
-// through.
+// status.Code(err) keeps working on a Connect client. err stays its cause, so
+// errors.Is(err, context.Canceled) does too. Other errors pass through.
+//
+// A handler that returns the error of a call it made must convert it: Connect
+// does not forward another server's error, and the caller would get Internal
+// without a message. ranger forwards it, and so does a converted error.
 func FromConnectError(err error) error {
 	if err == nil {
 		return nil
@@ -72,18 +97,49 @@ func FromConnectError(err error) error {
 	for _, d := range ce.Details() {
 		p.Details = append(p.Details, connectproto.ErrorDetailToAny(d))
 	}
-	return status.ErrorProto(p)
+	return &remoteStatusError{status: status.FromProto(p), cause: err}
+}
+
+// remoteStatusError is a ranger status error that remembers the Connect error
+// it was made from.
+type remoteStatusError struct {
+	status *status.Status
+	cause  error
+}
+
+func (e *remoteStatusError) Error() string              { return e.status.Err().Error() }
+func (e *remoteStatusError) GRPCStatus() *status.Status { return e.status }
+func (e *remoteStatusError) Unwrap() error              { return e.cause }
+
+// convertError is ToConnectError for the error of a call being served.
+//
+// On a ranger path it keeps to ranger's reading of an error that is not a
+// status error itself: Unknown, with the error's full text. Connect withholds
+// that text from its clients, and ToConnectError finds a status error inside
+// a wrapped one; ranger clients have always seen neither.
+func convertError(ctx context.Context, err error) error {
+	if err == nil || !isRangerCall(ctx) {
+		return ToConnectError(err)
+	}
+	if isConnectError(err) {
+		return err
+	}
+	return connectErrorFromStatus(status.Convert(err), err)
 }
 
 // StatusInterceptor converts the ranger status errors of the handler and of
 // the interceptors that run inside it into Connect errors, so they reach every
 // protocol with their code and details. Put it outermost; NewServer does.
+//
+// Any other error is Unknown in both protocols. Ranger clients get its text,
+// as ranger's server sends it; Connect clients do not, as Connect withholds it.
+//
 // An error with a google.rpc.RetryInfo detail also sets the Retry-After
 // header, as ranger's server does, for proxies and plain HTTP clients.
 func StatusInterceptor() connect.ServerInterceptor {
 	return func(next connect.ServerFunc) connect.ServerFunc {
 		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
-			err := ToConnectError(next(ctx, spec, stream))
+			err := convertError(ctx, next(ctx, spec, stream))
 			if secs, ok := retryAfterSeconds(err); ok {
 				if info, ok := connect.CallInfoForServerContext(ctx); ok {
 					info.ResponseHeader().Set("Retry-After", strconv.FormatInt(secs, 10))
@@ -137,7 +193,7 @@ func NewServer(interceptors ...connect.ServerInterceptor) *connect.Server {
 // headers alone: an interceptor further out may still replace the error.
 func convertErrors(next connect.ServerFunc) connect.ServerFunc {
 	return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
-		return ToConnectError(next(ctx, spec, stream))
+		return convertError(ctx, next(ctx, spec, stream))
 	}
 }
 

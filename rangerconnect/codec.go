@@ -10,33 +10,72 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connectproto"
+	"go.mondoo.com/ranger-rpc"
 	"google.golang.org/protobuf/proto"
 )
 
+// rangerCodec reads and writes messages as ranger's server does.
+//
 // Connect picks a unary codec by the request's content type,
-// application/<codec name>. Naming a binary codec "protobuf" makes a Connect
-// handler accept ranger's application/protobuf as it is, and answer with the
-// same content type, without rewriting a byte of the body.
-const codecNameRangerProto = "protobuf"
-
-// rangerProtoCodec is Connect's binary codec under ranger's name.
-type rangerProtoCodec struct{ *connectproto.BinaryCodec }
-
-func (rangerProtoCodec) Name() string { return codecNameRangerProto }
-
-// rangerJSONCodec is Connect's JSON codec with ranger's JSON behavior: proto
-// field names on output (big_number, not bigNumber), unknown fields
-// discarded, and an empty body read as an empty message.
-type rangerJSONCodec struct{ *connectproto.JSONCodec }
-
-func newRangerJSONCodec() rangerJSONCodec {
-	c := connectproto.NewJSONCodec()
-	c.MarshalOptions.UseProtoNames = true
-	c.UnmarshalOptions.DiscardUnknown = true
-	return rangerJSONCodec{c}
+// application/<codec name>, and uses it both ways. ranger picks the request's
+// encoding by Content-Type and the response's by Accept, so there is a codec
+// for each combination; the bridge selects one by rewriting the content type.
+type rangerCodec struct {
+	protoIn, protoOut bool
 }
 
-func (c rangerJSONCodec) UnmarshalRead(_ context.Context, src io.Reader, msg any) error {
+// rangerCodecFor returns the codec for a ranger request's headers.
+func rangerCodecFor(contentType, accept string) rangerCodec {
+	if accept == "" {
+		accept = contentType
+	}
+	return rangerCodec{protoIn: isRangerProto(contentType), protoOut: isRangerProto(accept)}
+}
+
+func (c rangerCodec) Name() string {
+	switch {
+	case c.protoIn && c.protoOut:
+		return "protobuf"
+	case c.protoIn:
+		return "protobuf-to-json"
+	case c.protoOut:
+		return "json-to-protobuf"
+	default:
+		return "json"
+	}
+}
+
+func (c rangerCodec) responseContentType() string {
+	if c.protoOut {
+		return ranger.ContentTypeProtobuf
+	}
+	return ranger.ContentTypeJson
+}
+
+// vtprotoMessage is implemented by messages with vtprotobuf code. ranger's
+// server writes responses with it. Besides being faster, it does not refuse a
+// string that is not valid UTF-8, which proto.Marshal does.
+type vtprotoMessage interface{ MarshalVT() ([]byte, error) }
+
+func (c rangerCodec) MarshalWrite(ctx context.Context, dst io.Writer, msg any) error {
+	if !c.protoOut {
+		return rangerJSON.MarshalWrite(ctx, dst, msg)
+	}
+	if m, ok := msg.(vtprotoMessage); ok {
+		data, err := m.MarshalVT()
+		if err != nil {
+			return err
+		}
+		_, err = dst.Write(data)
+		return err
+	}
+	return rangerProto.MarshalWrite(ctx, dst, msg)
+}
+
+func (c rangerCodec) UnmarshalRead(ctx context.Context, src io.Reader, msg any) error {
+	if c.protoIn {
+		return rangerProto.UnmarshalRead(ctx, src, msg)
+	}
 	m, ok := msg.(proto.Message)
 	if !ok {
 		return fmt.Errorf("%w: got %T", connectproto.ErrNotProtoMessage, msg)
@@ -50,12 +89,29 @@ func (c rangerJSONCodec) UnmarshalRead(_ context.Context, src io.Reader, msg any
 	if len(data) == 0 {
 		return nil
 	}
-	return c.UnmarshalOptions.Unmarshal(data, m)
+	return rangerJSON.UnmarshalOptions.Unmarshal(data, m)
+}
+
+var (
+	rangerProto = connectproto.NewBinaryCodec()
+	rangerJSON  = newRangerJSON()
+)
+
+// newRangerJSON returns Connect's JSON codec with ranger's options: proto
+// field names on output (big_number, not bigNumber) and unknown fields
+// discarded.
+func newRangerJSON() *connectproto.JSONCodec {
+	c := connectproto.NewJSONCodec()
+	c.MarshalOptions.UseProtoNames = true
+	c.UnmarshalOptions.DiscardUnknown = true
+	return c
 }
 
 func rangerCodecs() []connect.Codec {
 	return []connect.Codec{
-		rangerProtoCodec{connectproto.NewBinaryCodec()},
-		newRangerJSONCodec(),
+		rangerCodec{protoIn: true, protoOut: true},
+		rangerCodec{protoIn: true, protoOut: false},
+		rangerCodec{protoIn: false, protoOut: true},
+		rangerCodec{protoIn: false, protoOut: false},
 	}
 }

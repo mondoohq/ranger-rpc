@@ -6,6 +6,7 @@ package rangerconnect_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -228,5 +229,82 @@ func TestOtelObserverBuckets(t *testing.T) {
 	slow, _ := slices.BinarySearch(m.bounds, 0.400)
 	if fast == slow {
 		t.Errorf("20ms and 400ms share a bucket of %v", m.bounds)
+	}
+}
+
+// vtMessage has vtprotobuf's marshaler.
+type vtMessage struct{ *emptypb.Empty }
+
+func (vtMessage) MarshalVT() ([]byte, error) { return []byte{0xa, 1, 0xff}, nil }
+
+// ranger's server writes messages with vtprotobuf when they have it, which
+// lets a string that is not valid UTF-8 through.
+func TestRangerPathUsesVTProto(t *testing.T) {
+	srv := rangerconnect.NewServer()
+	m := unary("/acme.v1.Scan/Run")
+	m.Handler = func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+		if err := stream.Receive(&emptypb.Empty{}); err != nil {
+			return err
+		}
+		return stream.Send(vtMessage{&emptypb.Empty{}})
+	}
+	srv.Register(m)
+	w, _ := serve(t, srv, "/Scan/Run", map[string]string{"Content-Type": "application/protobuf"}, nil)
+	if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), []byte{0xa, 1, 0xff}) {
+		t.Errorf("HTTP %d, body %x", w.Code, w.Body)
+	}
+}
+
+// The text of an error that is not a status error reaches ranger clients, as
+// it always did, and is withheld from Connect clients, as Connect does.
+func TestPlainErrorText(t *testing.T) {
+	for path, want := range map[string]bool{"/Scan/Run": true, "/acme.v1.Scan/Run": false} {
+		srv := rangerconnect.NewServer()
+		m := unary("/acme.v1.Scan/Run")
+		m.Handler = answer(errors.New("db: no such asset"))
+		srv.Register(m)
+		w, o := serve(t, srv, path, map[string]string{"Content-Type": "application/json"}, []byte("{}"))
+		if got := strings.Contains(w.Body.String(), "no such asset"); got != want || o.Code != codes.Unknown {
+			t.Errorf("%s: code %s, body %s", path, o.Code, w.Body)
+		}
+	}
+}
+
+// A handler that returns the error of a call it made to another server.
+func TestForwardedError(t *testing.T) {
+	remote := connect.NewError(connect.CodeNotFound, "no such asset").WithRemote()
+	for _, path := range []string{"/Scan/Run", "/acme.v1.Scan/Run"} {
+		for _, tc := range []struct {
+			name string
+			err  error
+			want codes.Code
+		}{
+			{"converted", rangerconnect.FromConnectError(remote), codes.NotFound},
+			// Connect's rule: not forwarded unless the handler says so.
+			{"as is", remote, codes.Internal},
+		} {
+			srv := rangerconnect.NewServer()
+			m := unary("/acme.v1.Scan/Run")
+			m.Handler = answer(tc.err)
+			srv.Register(m)
+			_, o := serve(t, srv, path, map[string]string{"Content-Type": "application/json"}, []byte("{}"))
+			if o.Code != tc.want {
+				t.Errorf("%s %s: code %s, want %s", path, tc.name, o.Code, tc.want)
+			}
+		}
+	}
+}
+
+func TestFromConnectErrorKeepsCause(t *testing.T) {
+	ce := connect.NewError(connect.CodeDeadlineExceeded, "late").WithCause(context.DeadlineExceeded)
+	err := rangerconnect.FromConnectError(ce)
+	if status.Code(err) != codes.DeadlineExceeded || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("got %v, code %s", err, status.Code(err))
+	}
+	// The outermost error decides: a Connect error made from a status error
+	// keeps its own code.
+	outer := connect.NewError(connect.CodeInternal, "x").WithCause(err)
+	if got := connect.CodeOf(rangerconnect.ToConnectError(outer)); got != connect.CodeInternal {
+		t.Errorf("code %s, want internal", got)
 	}
 }
