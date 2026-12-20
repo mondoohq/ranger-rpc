@@ -181,6 +181,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	full, isRanger := h.rangerNames[service]
 	_, isConnect := h.connectNames[service]
 	switch {
+	// On a path both protocols share, a request that looks like ranger's is.
 	case isConnect && h.cfg.connectPaths && !(isRanger && isRangerRequest(r)):
 		obs = Observation{Engine: EngineConnect, Protocol: protocolOf(r), Procedure: h.procedureLabel(service, method)}
 	case isRanger:
@@ -332,7 +333,10 @@ func isRangerContentType(contentType string) bool {
 }
 
 // isRangerProto reports whether ranger's server reads or writes protobuf for
-// this exact Content-Type or Accept value; for any other, it is JSON.
+// this exact Content-Type or Accept value; for any other, it is JSON. That
+// includes "application/protobuf; charset=utf-8": ranger accepts the request
+// (see isRangerContentType) and then reads and answers JSON. Do not normalize
+// the value here, or callers would get another encoding than they do today.
 func isRangerProto(value string) bool {
 	switch value {
 	case ranger.ContentTypeProtobuf, ranger.ContentTypeOctetProtobuf, ranger.ContentTypeGrpcProtobuf:

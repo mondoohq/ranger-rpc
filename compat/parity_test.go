@@ -240,10 +240,15 @@ func TestMalformedBody(t *testing.T) {
 		{h, http.StatusBadRequest},
 	} {
 		ts := startServer(t, tc.handler, false)
-		for ct, body := range map[string]string{"application/protobuf": "\xff\xff", "application/json": `{"text":`} {
-			r := exchange(t, ts.Client(), http.MethodPost, ts.URL+"/api/CompatService/Echo", http.Header{"Content-Type": {ct}}, []byte(body))
-			if r.Status != tc.status || r.ContentType != ct {
-				t.Errorf("%s: %s, want HTTP %d", ct, show(r), tc.status)
+		for _, req := range []struct{ contentType, body, answer string }{
+			{"application/protobuf", "\xff\xff", "application/protobuf"},
+			{"application/json", `{"text":`, "application/json"},
+			// Valid protobuf, but with a parameter ranger reads it as JSON.
+			{"application/protobuf; charset=utf-8", "\n\x01x", "application/json"},
+		} {
+			r := exchange(t, ts.Client(), http.MethodPost, ts.URL+"/api/CompatService/Echo", http.Header{"Content-Type": {req.contentType}}, []byte(req.body))
+			if r.Status != tc.status || r.ContentType != req.answer {
+				t.Errorf("%s: %s, want HTTP %d %s", req.contentType, show(r), tc.status, req.answer)
 			}
 		}
 	}
