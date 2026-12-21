@@ -108,9 +108,17 @@ changes for each phase.
 - Until clients move, deadlines still do not reach handlers: ranger-rpc
   clients do not send them.
 - A raw HTTP caller gets the same answer from both engines: `TestWireParity`
-  compares them request by request. The one deliberate difference is a body
-  that does not parse, which now fails with HTTP 400 `InvalidArgument`
-  instead of HTTP 500 `Unknown`.
+  compares them request by request. The deliberate differences: a body that
+  does not parse now fails with HTTP 400 `InvalidArgument` instead of HTTP
+  500 `Unknown`, and a `Request-Timeout` that has already expired fails with
+  `DeadlineExceeded` before the handler runs.
+- rangerguard and its modules work in front of either engine and on either
+  path (`compat/guard_test.go`). A Connect path is a second URL for each
+  method, so rules that decide by URL must learn it before the Connect paths
+  open.
+- The Connect paths refuse HTTP GET unless a server opts in: a GET carries
+  its message in the URL, which rangerguard's certificate authenticator does
+  not sign.
 
 ## Alternatives considered
 

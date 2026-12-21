@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ type Option func(*handlerConfig)
 type handlerConfig struct {
 	httpOptions   []connecthttp.Option
 	connectPaths  bool
+	connectGET    bool
 	rangerContext bool
 	legacy        http.Handler
 	selector      EngineSelector
@@ -50,9 +52,23 @@ func WithoutConnectPaths() Option {
 	return func(c *handlerConfig) { c.connectPaths = false }
 }
 
+// WithConnectGET lets Connect clients call methods marked
+// idempotency_level = NO_SIDE_EFFECTS with HTTP GET, as connecthttp.Mount
+// does. Without it, the Connect paths answer GET with 405, as ranger paths
+// only take a message in the body.
+//
+// Only use it where authentication does not depend on the body. A GET
+// carries its message in the URL, not the body, so rangerguard's certificate
+// authenticator, which signs the body, would accept any message there with a
+// token signed for an empty body.
+func WithConnectGET() Option {
+	return func(c *handlerConfig) { c.connectGET = true }
+}
+
 // WithoutRangerMetadata stops copying the request headers into ranger
 // metadata (metadata.FromIncomingContext). Handlers that read headers
-// through connect.CallInfoForServerContext no longer need it.
+// through connect.CallInfoForServerContext no longer need it. A ranger
+// call's Request-Timeout still sets the handler's deadline.
 func WithoutRangerMetadata() Option {
 	return func(c *handlerConfig) { c.rangerContext = false }
 }
@@ -125,6 +141,7 @@ func NewHandler(server *connect.Server, opts ...Option) (http.Handler, error) {
 		rangerNames:  map[string]string{},
 		connectNames: map[string]struct{}{},
 		procedures:   map[string]struct{}{},
+		unary:        map[string]struct{}{},
 		connectMux:   http.NewServeMux(),
 		rangerMux:    http.NewServeMux(),
 		cfg:          cfg,
@@ -140,6 +157,7 @@ func NewHandler(server *connect.Server, opts ...Option) (http.Handler, error) {
 			// ranger has no streaming; the method stays Connect-only.
 			continue
 		}
+		h.unary[spec.Procedure] = struct{}{}
 		short := full[strings.LastIndex(full, ".")+1:]
 		if prev, ok := h.rangerNames[short]; ok && prev != full {
 			return nil, fmt.Errorf("rangerconnect: services %s and %s share the ranger path /%s/", prev, full, short)
@@ -163,6 +181,8 @@ type handler struct {
 	connectNames map[string]struct{}
 	// procedures holds the registered procedures, /<full name>/<method>.
 	procedures map[string]struct{}
+	// unary holds the unary ones: the only ones on the ranger paths.
+	unary      map[string]struct{}
 	connectMux *http.ServeMux
 	rangerMux  *http.ServeMux
 	cfg        handlerConfig
@@ -173,16 +193,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Route first: which procedure, which protocol, which engine.
 	var obs Observation
-	service, method, ok := splitProcedure(r.URL.Path)
-	if !ok {
-		ranger.HttpError(span, w, r, status.Error(codes.NotFound, r.URL.Path+" is not available"))
-		return
-	}
+	// method is empty for a path that has no method or one that is not a
+	// method name, such as /Scan/ or /Scan/Run/x. On a ranger path, ranger
+	// answers it, like a method it lacks, with "method not defined".
+	service, method := splitPath(r.URL.Path)
 	full, isRanger := h.rangerNames[service]
 	_, isConnect := h.connectNames[service]
 	switch {
 	// On a path both protocols share, a request that looks like ranger's is.
 	case isConnect && h.cfg.connectPaths && !(isRanger && isRangerRequest(r)):
+		if method == "" {
+			ranger.HttpError(span, w, r, status.Error(codes.NotFound, r.URL.Path+" is not available"))
+			return
+		}
 		obs = Observation{Engine: EngineConnect, Protocol: protocolOf(r), Procedure: h.procedureLabel(service, method)}
 	case isRanger:
 		engine := EngineConnect
@@ -215,21 +238,60 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if h.cfg.rangerContext {
-		ctx, cancel, err := ranger.AnnotateContext(r.Context(), r)
-		if err != nil {
-			ranger.HttpError(span, w, r, err)
+	if obs.Protocol != ProtocolRanger {
+		if r.Method == http.MethodGet && !h.cfg.connectGET {
+			w.Header().Set("Allow", http.MethodPost)
+			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		defer cancel()
-		r = r.WithContext(ctx)
-	}
-	if obs.Protocol != ProtocolRanger {
+		if h.cfg.rangerContext {
+			ctx, cancel := connectMetadata(r)
+			defer cancel()
+			r = r.WithContext(ctx)
+		}
 		h.connectMux.ServeHTTP(w, r)
 		return
 	}
 	h.serveRanger(w, r, span, full, method)
 }
+
+// connectMetadata returns r's context with its headers as ranger metadata,
+// for a call on a Connect path. ranger's Request-Timeout is left out of it:
+// Connect clients set deadlines their own way, and an error for a bad value
+// would be in ranger's format, which they cannot read.
+func connectMetadata(r *http.Request) (context.Context, context.CancelFunc) {
+	if r.Header.Get(requestTimeoutHeader) != "" {
+		rr := *r
+		rr.Header = r.Header.Clone()
+		rr.Header.Del(requestTimeoutHeader)
+		r = &rr
+	}
+	ctx, cancel, err := ranger.AnnotateContext(r.Context(), r)
+	if err != nil {
+		// Only Request-Timeout can fail, and it is not there.
+		return r.Context(), func() {}
+	}
+	return ctx, cancel
+}
+
+// rangerContext returns the context for a ranger call, as ranger's server
+// prepares it: the deadline of Request-Timeout and, unless
+// WithoutRangerMetadata, the headers as ranger metadata.
+func (h *handler) rangerContext(r *http.Request) (context.Context, context.CancelFunc, error) {
+	ctx, cancel, err := ranger.AnnotateContext(r.Context(), r)
+	if err != nil || h.cfg.rangerContext {
+		return ctx, cancel, err
+	}
+	deadline, ok := ctx.Deadline()
+	cancel()
+	if !ok {
+		return r.Context(), func() {}, nil
+	}
+	ctx, cancel = context.WithDeadline(r.Context(), deadline)
+	return ctx, cancel, nil
+}
+
+const requestTimeoutHeader = "Request-Timeout"
 
 // procedureLabel names a procedure for the observer. The method comes from
 // the URL, so one that is not registered is reported as UnknownMethod: a
@@ -261,10 +323,54 @@ func isRangerRequest(r *http.Request) bool {
 		!strings.Contains(strings.ToLower(r.Header.Get("Te")), "trailers")
 }
 
-// rangerCallKey marks the context of a call on a ranger path.
+// rangerCallKey marks the context of a call on a ranger path. Its value is
+// the call's *rangerCall.
 type rangerCallKey struct{}
 
-func isRangerCall(ctx context.Context) bool { return ctx.Value(rangerCallKey{}) != nil }
+// rangerCall is what the bridge and the interceptors share of a ranger call.
+type rangerCall struct {
+	// header is the request's headers as the client sent them. The bridge
+	// rewrites some for Connect; restoreRangerHeader puts them back.
+	header   http.Header
+	restored bool
+
+	// status is the error the call ends with, as the handler returned it,
+	// and err what StatusInterceptor made of it; nil if the error came from
+	// elsewhere.
+	status *spb.Status
+	err    *connect.Error
+}
+
+func rangerCallFrom(ctx context.Context) *rangerCall {
+	call, _ := ctx.Value(rangerCallKey{}).(*rangerCall)
+	return call
+}
+
+func isRangerCall(ctx context.Context) bool { return rangerCallFrom(ctx) != nil }
+
+// restoreRangerHeader gives the handler and the interceptors of a ranger
+// call the headers the client sent, in connect.CallInfo: Content-Type and
+// Accept as they were, and none that the bridge added for Connect.
+func restoreRangerHeader(ctx context.Context) {
+	call := rangerCallFrom(ctx)
+	if call == nil || call.restored {
+		return
+	}
+	call.restored = true
+	info, ok := connect.CallInfoForServerContext(ctx)
+	if !ok {
+		return
+	}
+	hdr := info.RequestHeader()
+	for k := range hdr.All() {
+		hdr.Delete(k)
+	}
+	for k, vs := range call.header {
+		for _, v := range vs {
+			hdr.Add(k, v)
+		}
+	}
+}
 
 // serveRanger serves one ranger call through the Connect handler: the path
 // and content type are mapped in, the content type and error body are mapped
@@ -277,15 +383,26 @@ func (h *handler) serveRanger(w http.ResponseWriter, r *http.Request, span trace
 		return
 	}
 	procedure := "/" + full + "/" + method
-	if _, ok := h.procedures[procedure]; !ok {
-		// Connect would answer Unimplemented. Clients that fall back when a
-		// server lacks a method look for ranger's NotFound.
+	if _, ok := h.unary[procedure]; !ok {
+		// Connect would answer Unimplemented, or for a streaming method,
+		// Unsupported Media Type. Clients that fall back when a server lacks
+		// a method look for ranger's NotFound.
 		ranger.HttpError(span, w, r, status.Error(codes.NotFound, "method not defined"))
 		return
 	}
+	// Checked after the content type and the method, as ranger does.
+	ctx, cancel, err := h.rangerContext(r)
+	if err != nil {
+		ranger.HttpError(span, w, r, err)
+		return
+	}
+	defer cancel()
 
 	codec := rangerCodecFor(contentType, r.Header.Get("Accept"))
-	inner := r.Clone(context.WithValue(r.Context(), rangerCallKey{}, true))
+	call := &rangerCall{header: r.Header}
+	inner := r.Clone(context.WithValue(ctx, rangerCallKey{}, call))
+	body := &readErrorRecorder{ReadCloser: inner.Body}
+	inner.Body = body
 	// ranger does not look at the HTTP method; Connect accepts POST only.
 	inner.Method = http.MethodPost
 	inner.URL.Path = procedure
@@ -310,9 +427,17 @@ func (h *handler) serveRanger(w http.ResponseWriter, r *http.Request, span trace
 	}
 
 	// An error: re-encode it the way ranger's server does.
-	p, ok := statusFromWireError(rw.body.Bytes())
-	if !ok {
-		p = &spb.Status{Code: int32(status.CodeFromHTTPStatus(rw.status)), Message: http.StatusText(rw.status)}
+	p := call.status
+	switch {
+	case body.err != nil:
+		// ranger's answer to any body it could not read, such as one over
+		// the limit of an http.MaxBytesHandler in front.
+		p = &spb.Status{Code: int32(codes.DataLoss), Message: "unrecoverable data loss or corruption"}
+	case p == nil:
+		var ok bool
+		if p, ok = statusFromWireError(rw.body.Bytes()); !ok {
+			p = &spb.Status{Code: int32(status.CodeFromHTTPStatus(rw.status)), Message: http.StatusText(rw.status)}
+		}
 	}
 	hdr := w.Header()
 	for _, k := range []string{"Accept-Encoding", "Content-Encoding", "Content-Length", "Accept-Post", "Allow"} {
@@ -345,6 +470,20 @@ func isRangerProto(value string) bool {
 	return false
 }
 
+// splitPath splits /<service>/<method>. method is empty if the rest of the
+// path is not a method name; service is empty if there is no method part.
+func splitPath(path string) (service, method string) {
+	path = strings.TrimPrefix(path, "/")
+	service, method, ok := strings.Cut(path, "/")
+	if !ok {
+		return "", ""
+	}
+	if strings.Contains(method, "/") {
+		method = ""
+	}
+	return service, method
+}
+
 // splitProcedure splits /<service>/<method>.
 func splitProcedure(path string) (service, method string, ok bool) {
 	path = strings.TrimPrefix(path, "/")
@@ -353,6 +492,21 @@ func splitProcedure(path string) (service, method string, ok bool) {
 		return "", "", false
 	}
 	return service, method, true
+}
+
+// readErrorRecorder keeps the first error, other than io.EOF, of reading a
+// request body.
+type readErrorRecorder struct {
+	io.ReadCloser
+	err error
+}
+
+func (r *readErrorRecorder) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if err != nil && err != io.EOF && r.err == nil {
+		r.err = err
+	}
+	return n, err
 }
 
 // rangerResponseWriter passes a successful response through under

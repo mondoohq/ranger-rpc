@@ -72,17 +72,17 @@ func (c rangerCodec) MarshalWrite(ctx context.Context, dst io.Writer, msg any) e
 	return rangerProto.MarshalWrite(ctx, dst, msg)
 }
 
-func (c rangerCodec) UnmarshalRead(ctx context.Context, src io.Reader, msg any) error {
-	if c.protoIn {
-		return rangerProto.UnmarshalRead(ctx, src, msg)
-	}
+func (c rangerCodec) UnmarshalRead(_ context.Context, src io.Reader, msg any) error {
 	m, ok := msg.(proto.Message)
 	if !ok {
 		return fmt.Errorf("%w: got %T", connectproto.ErrNotProtoMessage, msg)
 	}
-	data, err := io.ReadAll(src)
+	data, err := readAll(src)
 	if err != nil {
 		return err
+	}
+	if c.protoIn {
+		return rangerProto.UnmarshalOptions.Unmarshal(data, m)
 	}
 	// ranger's generated server reads an empty JSON body as an empty
 	// message; curl calls rely on it.
@@ -90,6 +90,16 @@ func (c rangerCodec) UnmarshalRead(ctx context.Context, src io.Reader, msg any) 
 		return nil
 	}
 	return rangerJSON.UnmarshalOptions.Unmarshal(data, m)
+}
+
+// readAll returns the message. Connect hands a codec the whole message in a
+// buffer; reading it from there, without a copy, keeps a large message from
+// taking twice its size in memory. Both unmarshalers copy what they keep.
+func readAll(src io.Reader) ([]byte, error) {
+	if b, ok := src.(interface{ Bytes() []byte }); ok {
+		return b.Bytes(), nil
+	}
+	return io.ReadAll(src)
 }
 
 var (

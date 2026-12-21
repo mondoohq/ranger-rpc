@@ -117,14 +117,24 @@ func (e *remoteStatusError) Unwrap() error              { return e.cause }
 // status error itself: Unknown, with the error's full text. Connect withholds
 // that text from its clients, and ToConnectError finds a status error inside
 // a wrapped one; ranger clients have always seen neither.
+//
+// It also keeps the status of a ranger call's error, so the bridge can send
+// it to the client as it is, rather than as read back from Connect's error
+// body, which keeps only type URLs of the form type.googleapis.com/<name>.
 func convertError(ctx context.Context, err error) error {
-	if err == nil || !isRangerCall(ctx) {
+	call := rangerCallFrom(ctx)
+	if err == nil || call == nil {
 		return ToConnectError(err)
 	}
 	if isConnectError(err) {
 		return err
 	}
-	return connectErrorFromStatus(status.Convert(err), err)
+	st := status.Convert(err)
+	converted := connectErrorFromStatus(st, err)
+	if ce, ok := converted.(*connect.Error); ok {
+		call.status, call.err = st.Proto(), ce
+	}
+	return converted
 }
 
 // StatusInterceptor converts the ranger status errors of the handler and of
@@ -136,10 +146,22 @@ func convertError(ctx context.Context, err error) error {
 //
 // An error with a google.rpc.RetryInfo detail also sets the Retry-After
 // header, as ranger's server does, for proxies and plain HTTP clients.
+//
+// On a ranger call, it also gives the interceptors and the handler the
+// request headers the client sent (connect.CallInfo's RequestHeader): the
+// bridge rewrites some of them on the way into Connect.
 func StatusInterceptor() connect.ServerInterceptor {
 	return func(next connect.ServerFunc) connect.ServerFunc {
 		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+			restoreRangerHeader(ctx)
 			err := convertError(ctx, next(ctx, spec, stream))
+			if call := rangerCallFrom(ctx); call != nil {
+				// The error the client gets is the last one converted, or
+				// one an interceptor made: then the bridge reads its body.
+				if ce, _ := err.(*connect.Error); ce == nil || ce != call.err {
+					call.status, call.err = nil, nil
+				}
+			}
 			if secs, ok := retryAfterSeconds(err); ok {
 				if info, ok := connect.CallInfoForServerContext(ctx); ok {
 					info.ResponseHeader().Set("Retry-After", strconv.FormatInt(secs, 10))
@@ -193,6 +215,7 @@ func NewServer(interceptors ...connect.ServerInterceptor) *connect.Server {
 // headers alone: an interceptor further out may still replace the error.
 func convertErrors(next connect.ServerFunc) connect.ServerFunc {
 	return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+		restoreRangerHeader(ctx)
 		return convertError(ctx, next(ctx, spec, stream))
 	}
 }

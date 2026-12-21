@@ -93,12 +93,24 @@ Check these points:
   dashboard or alert reads `ranger.server.ServeHTTP`, move it to the metrics
   of `NewOtelObserver`, or instrument the HTTP server.
 
+### rangerguard
+
+rangerguard, its authenticators (certificate, static token, default user),
+authorizers and hooks, and the ranger client plugins work as before, in front
+of either engine and on either path: rangerguard sees an ordinary HTTP
+request. [`compat/guard_test.go`](../compat/guard_test.go) checks each of them
+with every client.
+
 ### Opening the Connect paths
 
 Connect clients call `/acme.v1.Scan/Run` instead of `/Scan/Run`. These are new
 public URLs. `WithoutConnectPaths` keeps them closed until everything that
 decides by path knows them: authorization rules, the load balancer, rate
-limits. Then remove the option and add the mount:
+limits. An allow-list of ranger paths denies the new ones; a deny-list of
+ranger paths does not stop them. An authorizer that needs the method
+whichever path was called can decide in a Connect interceptor, by
+`spec.Procedure`, which is always `/acme.v1.Scan/Run`. Then remove the option
+and add the mount:
 
 ```diff
 -	rangerconnect.WithoutConnectPaths(), // see below
@@ -109,11 +121,25 @@ limits. Then remove the option and add the mount:
 ```
 
 The Connect paths refuse messages over 4 MiB, Connect's default. The ranger
-paths have no limit, as before. To set one, which then applies to both:
+paths have no limit, as before, so one large request can take a lot of
+memory: plan to set one, above the largest message your clients send. It then
+applies to both, and a larger message fails with HTTP 429
+`ResourceExhausted`:
 
 ```go
 rangerconnect.WithHTTPOptions(connecthttp.WithReadMaxBytes(64<<20)),
 ```
+
+Do not set it to 0: on the Connect paths, it also bounds what a gzip body may
+unpack to. rangerguard's certificate authenticator reads the whole body
+before any of this; `http.MaxBytesHandler` in front of rangerguard limits
+that too, and ranger clients get the answer they got from ranger for it.
+
+The Connect paths answer HTTP GET with 405. Connect allows GET for methods
+marked `idempotency_level = NO_SIDE_EFFECTS`, with the message in the URL;
+rangerguard's certificate authenticator signs the body, so a token signed for
+an empty body would let any message through. `rangerconnect.WithConnectGET()`
+allows GET, for services that do not depend on that signature.
 
 ## 3. Move traffic to the Connect engine
 
@@ -216,6 +242,12 @@ method by method: both styles work side by side.
 | `status.Errorf(codes.NotFound, "no %s", id)` | `connect.Errorf(connect.CodeNotFound, "no %s", id)` |
 | `st.WithDetails(msg)` | `d, err := connectproto.NewErrorDetail(msg)`, then `connectErr.WithDetail(d)` |
 | `md, _ := metadata.FromIncomingContext(ctx)`<br>`md.First("X-Custom")` | `info, _ := connect.CallInfoForServerContext(ctx)`<br>`info.RequestHeader().Get("X-Custom")` |
+| `md.First("X-Forwarded-For")`, which ranger extends with the client's address | `info.PeerAddr`, and `info.RequestHeader().Get("X-Forwarded-For")` for what the client sent |
+| `md.First("X-Forwarded-Host")`, which ranger sets from the request | `info.RequestHeader().Get("Host")` |
+
+On a ranger path, `info.RequestHeader()` holds the headers as the client sent
+them, `Content-Type` and `Accept` included, as ranger metadata does. That
+needs `rangerconnect.NewServer`, or `StatusInterceptor` outermost.
 
 `rangerguard.UserFromContext(ctx)` works in both. rangerguard is HTTP
 middleware and does not depend on ranger's server.
@@ -223,7 +255,8 @@ middleware and does not depend on ranger's server.
 Start this only once step 3 is done for good: the ranger engine does not
 understand Connect errors and would answer them with `Unknown`. Remove
 `WithLegacy` first. When no handler reads ranger metadata, add
-`rangerconnect.WithoutRangerMetadata()`.
+`rangerconnect.WithoutRangerMetadata()`. A ranger client's `Request-Timeout`
+still sets the deadline.
 
 ## 6. Remove ranger
 
@@ -243,14 +276,21 @@ delete the generated `*.ranger.go` files and the plugin from `go:generate`.
 
 Until step 6, a ranger client cannot tell which engine answers. Both give the
 same HTTP status, content type, `Retry-After` header and body, for every
-combination of `Content-Type` and `Accept`, every error code, plain Go errors,
-missing methods, any HTTP method and any message size.
+combination of `Content-Type` and `Accept`, every error code and detail, plain
+Go errors, missing methods and malformed paths, any HTTP method, any message
+size, and a body limit set in front of the server.
 
 [`compat/parity_test.go`](../compat/parity_test.go) sends the same raw
 requests to both and compares the answers, and
 [`compat/MATRIX.md`](../compat/MATRIX.md) does it with the generated clients.
 Both run in CI.
 
-There is one deliberate difference: a request body that does not parse fails
-with HTTP 400 `InvalidArgument` instead of HTTP 500 `Unknown`. The call fails
-either way.
+There are two deliberate differences. Both calls fail either way:
+
+- A request body that does not parse fails with HTTP 400 `InvalidArgument`
+  instead of HTTP 500 `Unknown`. HTTP clients that retry 5xx answers no
+  longer retry it.
+- A `Request-Timeout` that has already expired, such as `1n` or a negative
+  one, fails with `DeadlineExceeded` before the handler runs. ranger ran the
+  handler with an expired context. ranger's Go client sends no
+  `Request-Timeout`.

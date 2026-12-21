@@ -23,7 +23,8 @@
 //
 // Server side, NewHandler serves the services of a connect.Server on both
 // protocols at once: Connect, gRPC and gRPC-Web at the Connect paths, and
-// ranger at the ranger paths. A handler written against ranger's generated
+// ranger at the ranger paths, behind the same HTTP middleware, rangerguard
+// included. A handler written against ranger's generated
 // interface is already a Connect v2 handler, since the method shapes match;
 // NewServer adds the interceptor that turns the ranger status errors those
 // handlers and their interceptors return into Connect errors.

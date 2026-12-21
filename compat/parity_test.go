@@ -21,7 +21,9 @@ import (
 	"go.mondoo.com/ranger-rpc/compat/compatpb/compatpbconnect"
 	"go.mondoo.com/ranger-rpc/rangerconnect"
 	"go.mondoo.com/ranger-rpc/status"
+	spb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // parityService adds the things handlers do besides returning a message or a
@@ -40,6 +42,13 @@ func (s parityService) Fail(ctx context.Context, req *compatpb.FailRequest) (*co
 		return nil, context.DeadlineExceeded
 	case "nil":
 		return nil, nil
+	case "type-url":
+		// A detail whose type URL is not type.googleapis.com/<name>.
+		return nil, status.ErrorProto(&spb.Status{Code: int32(codes.NotFound), Message: "gone", Details: []*anypb.Any{
+			{TypeUrl: "example.com/google.rpc.RetryInfo", Value: []byte{0xa, 0x2, 0x8, 0x3}},
+		}})
+	case "bad-utf8":
+		return nil, status.Error(codes.NotFound, "gone \xff")
 	}
 	return s.service.Fail(ctx, req)
 }
@@ -167,7 +176,7 @@ func TestWireParity(t *testing.T) {
 	for c := codes.Canceled; c <= codes.Unauthenticated+1; c++ {
 		add("code "+c.String(), "Fail", protoHdr, pb(&compatpb.FailRequest{Code: int32(c), Message: "x"}))
 	}
-	for _, kind := range []string{"plain", "wrapped", "canceled", "deadline", "nil"} {
+	for _, kind := range []string{"plain", "wrapped", "canceled", "deadline", "nil", "type-url", "bad-utf8"} {
 		add("error "+kind, "Fail", protoHdr, pb(&compatpb.FailRequest{Message: kind}))
 		add("error "+kind+" json", "Fail", jsonHdr, []byte(`{"message":"`+kind+`"}`))
 	}
@@ -190,6 +199,15 @@ func TestWireParity(t *testing.T) {
 		add("metadata "+h, "Echo", with(protoHdr, "Accept-Encoding", "gzip", "User-Agent", "cnspec/1", "X-Custom", "v"),
 			pb(&compatpb.EchoRequest{EchoHeaders: []string{h}}))
 	}
+
+	// Paths that name the service, but no method it can have.
+	for _, p := range []string{"", "Nothing/", "Nothing/x", "nothing"} {
+		add("path "+p, p, protoHdr, nil)
+		add("path "+p+" json", p, jsonHdr, nil)
+	}
+	// ranger checks the content type, then the method, then the timeout.
+	add("bad timeout, missing method", "Missing", with(protoHdr, "Request-Timeout", "nope"), nil)
+	add("bad timeout, bad content type", "Echo", http.Header{"Content-Type": {"text/plain"}, "Request-Timeout": {"nope"}}, nil)
 
 	// ranger never looked at the HTTP method.
 	for _, m := range []string{http.MethodGet, http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodOptions} {
@@ -251,6 +269,29 @@ func TestMalformedBody(t *testing.T) {
 				t.Errorf("%s: %s, want HTTP %d %s", req.contentType, show(r), tc.status, req.answer)
 			}
 		}
+	}
+}
+
+// A body limit in front of the server, such as http.MaxBytesHandler, fails
+// the call as ranger did: HTTP 500 DataLoss, not Connect's 429.
+func TestBodyLimitInFrontParity(t *testing.T) {
+	srv := rangerconnect.NewServer()
+	compatpbconnect.RegisterCompatServiceHandler(srv, parityService{})
+	h, err := rangerconnect.NewHandler(srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := startServer(t, http.MaxBytesHandler(compatpb.NewCompatServiceServer(parityService{}), 64), false)
+	got := startServer(t, http.MaxBytesHandler(h, 64), false)
+	body, err := proto.Marshal(&compatpb.EchoRequest{Padding: bytes.Repeat([]byte{'x'}, 1<<10)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr := http.Header{"Content-Type": {"application/protobuf"}}
+	w := exchange(t, want.Client(), http.MethodPost, want.URL+"/api/CompatService/Echo", hdr, body)
+	g := exchange(t, got.Client(), http.MethodPost, got.URL+"/api/CompatService/Echo", hdr, body)
+	if !reflect.DeepEqual(w, g) {
+		t.Errorf("ranger  %s\nconnect %s", show(w), show(g))
 	}
 }
 

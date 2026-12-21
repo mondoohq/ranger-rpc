@@ -14,6 +14,10 @@ files, without breaking a ranger client already in the field.
   [migration guide](../docs/migrating-to-connect.md), compiled and run.
 - `switch_test.go` — the engine switch: flipping between the ranger and the
   Connect engine at run time, and what the observer reports for each.
+- `guard_test.go` — rangerguard's authenticators, authorizers and hooks, and
+  the ranger client plugins, in front of every server, with every client.
+- `bench_test.go` — what a ranger call costs on the server, for each engine:
+  `go test -run '^$' -bench Serve .`
 
 The bridge under test is [`rangerconnect`](../rangerconnect), in the main
 module. This is a module of its own so that the test service and its
