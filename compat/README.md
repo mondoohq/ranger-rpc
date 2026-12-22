@@ -16,6 +16,11 @@ files, without breaking a ranger client already in the field.
   Connect engine at run time, and what the observer reports for each.
 - `guard_test.go` — rangerguard's authenticators, authorizers and hooks, and
   the ranger client plugins, in front of every server, with every client.
+- `fuzz_test.go` — random requests sent to the ranger server and to the
+  bridge, which must answer alike, deliberate differences aside:
+  `go test -run '^$' -fuzz FuzzWireParity -fuzztime 5m .`
+- `stress_test.go` — many clients at once while the engine flag flips, with
+  `-race`: every answer, the observer's count, and no goroutine left behind.
 - `bench_test.go` — what a ranger call costs on the server, for each engine:
   `go test -run '^$' -bench Serve .`
 

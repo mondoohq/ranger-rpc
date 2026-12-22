@@ -6,11 +6,13 @@ package compat_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
 	"time"
@@ -56,8 +58,12 @@ func (s parityService) Fail(ctx context.Context, req *compatpb.FailRequest) (*co
 // wireResponse is what a client can see of a response.
 type wireResponse struct {
 	Status                                   int
+	Proto                                    string
 	ContentType, ContentEncoding, RetryAfter string
-	Body                                     any
+	// ContentLength is -1 for a chunked or unannounced body.
+	ContentLength    int64
+	TransferEncoding []string
+	Body             any
 }
 
 func exchange(t *testing.T, hc *http.Client, method, url string, hdr http.Header, body []byte) wireResponse {
@@ -77,11 +83,14 @@ func exchange(t *testing.T, hc *http.Client, method, url string, hdr http.Header
 		t.Fatal(err)
 	}
 	r := wireResponse{
-		Status:          resp.StatusCode,
-		ContentType:     resp.Header.Get("Content-Type"),
-		ContentEncoding: resp.Header.Get("Content-Encoding"),
-		RetryAfter:      resp.Header.Get("Retry-After"),
-		Body:            payload,
+		Status:           resp.StatusCode,
+		Proto:            resp.Proto,
+		ContentLength:    resp.ContentLength,
+		TransferEncoding: resp.TransferEncoding,
+		ContentType:      resp.Header.Get("Content-Type"),
+		ContentEncoding:  resp.Header.Get("Content-Encoding"),
+		RetryAfter:       resp.Header.Get("Retry-After"),
+		Body:             payload,
 	}
 	if r.ContentType == "application/json" {
 		// protojson varies its whitespace on purpose.
@@ -220,24 +229,37 @@ func TestWireParity(t *testing.T) {
 	add("6 MiB", "Echo", protoHdr, pb(&compatpb.EchoRequest{Padding: bytes.Repeat([]byte{'x'}, 6<<20)}))
 
 	for name, h := range bridges {
-		t.Run(name, func(t *testing.T) {
-			ts := startServer(t, h, false)
-			for _, r := range requests {
-				path := "/api/CompatService/" + r.path
-				w := exchange(t, want.Client(), r.method, want.URL+path, r.hdr, r.body)
-				g := exchange(t, ts.Client(), r.method, ts.URL+path, r.hdr, r.body)
-				if !reflect.DeepEqual(w, g) {
-					t.Errorf("%s %s:\nranger  %s\nconnect %s", r.path, r.name, show(w), show(g))
+		ts := startServer(t, h, false)
+		// Clients in the field use both; net/http answers each its own way
+		// (chunking, Content-Length), so both must match.
+		for proto, client := range map[string]func(*httptest.Server) *http.Client{"HTTP/2": (*httptest.Server).Client, "HTTP/1.1": http1Client} {
+			t.Run(name+"/"+proto, func(t *testing.T) {
+				for _, r := range requests {
+					path := "/api/CompatService/" + r.path
+					w := exchange(t, client(want), r.method, want.URL+path, r.hdr, r.body)
+					g := exchange(t, client(ts), r.method, ts.URL+path, r.hdr, r.body)
+					if !reflect.DeepEqual(w, g) {
+						t.Errorf("%s %s:\nranger  %s\nconnect %s", r.path, r.name, show(w), show(g))
+					}
 				}
-			}
-			t.Logf("%d requests", len(requests))
-		})
+				t.Logf("%d requests", len(requests))
+			})
+		}
 	}
+}
+
+// http1Client is ts.Client() without HTTP/2.
+func http1Client(ts *httptest.Server) *http.Client {
+	tr := ts.Client().Transport.(*http.Transport).Clone()
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	tr.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	return &http.Client{Transport: tr}
 }
 
 func show(r wireResponse) string {
 	body := fmt.Sprintf("%q", r.Body)
-	return fmt.Sprintf("HTTP %d %q enc=%q retry=%q %s", r.Status, r.ContentType, r.ContentEncoding, r.RetryAfter, truncate(body, 120))
+	return fmt.Sprintf("%s %d %q enc=%q retry=%q length=%d te=%q %s", r.Proto, r.Status, r.ContentType, r.ContentEncoding, r.RetryAfter, r.ContentLength, r.TransferEncoding, truncate(body, 120))
 }
 
 // A body that does not parse is the one answer that differs on purpose: the
