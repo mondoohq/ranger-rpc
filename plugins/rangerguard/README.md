@@ -42,6 +42,8 @@ Out-of-the-box the following authentication method are available:
  * Certificate Authenticator
  * Static Token Authenticator
 
+The Certificate Authenticator looks up the certificate by the key id (`kid`) of the token and authenticates the caller as its subject (`sub`). Both must be equal, otherwise the token is rejected. Set `AllowSubjectMismatch` in `cert.Config` to accept tokens where they differ. The owner of any key can then sign in as any subject, so only use it if you trust every key owner to do that.
+
 
 ```
                                                             ┌───────────┐

@@ -21,6 +21,12 @@ import (
 	"go.mondoo.com/ranger-rpc/plugins/rangerguard/user"
 )
 
+// KeyStore returns the certificate that verifies tokens signed with a key id.
+//
+// The key id is the identity the caller signs in as, and it comes from the
+// token before anything is verified. Get must match it exactly and return an
+// error for an id it does not know. A store that ignores or normalizes the id
+// lets the owner of one key sign in under another id.
 type KeyStore interface {
 	Get(keyid string) (*x509.Certificate, error)
 }
@@ -28,14 +34,22 @@ type KeyStore interface {
 type Config struct {
 	KeyStore KeyStore
 	Expected jwt.Expected
+	// AllowSubjectMismatch accepts tokens whose subject (`sub`) differs from the
+	// key id (`kid`). By default they are rejected.
+	//
+	// The caller signs its own token, so with this set the owner of any key in
+	// the KeyStore can sign in as any subject. Only set it when every key owner
+	// is trusted to do that.
+	AllowSubjectMismatch bool
 }
 
 func New(cfg Config) *certificateAuthenticator {
 	return &certificateAuthenticator{
 		ks: cfg.KeyStore,
 		verifier: &CertJWTVerifier{
-			Ks:       cfg.KeyStore,
-			Expected: cfg.Expected,
+			Ks:                   cfg.KeyStore,
+			Expected:             cfg.Expected,
+			AllowSubjectMismatch: cfg.AllowSubjectMismatch,
 		},
 	}
 }
@@ -112,6 +126,8 @@ func (ca *certificateAuthenticator) readBody(request *http.Request) []byte {
 type CertJWTVerifier struct {
 	Ks       KeyStore
 	Expected jwt.Expected
+	// See Config.AllowSubjectMismatch.
+	AllowSubjectMismatch bool
 }
 
 func (v *CertJWTVerifier) Validate(rawToken string, dest *user.Claims) error {
@@ -150,6 +166,13 @@ func (v *CertJWTVerifier) Validate(rawToken string, dest *user.Claims) error {
 	err = out.Validate(expected)
 	if err != nil {
 		return err
+	}
+
+	// The key id selects the certificate that verifies the signature, the subject
+	// is the identity that the caller gets. The caller chooses both, so without
+	// this check the owner of any valid key can sign in as anybody.
+	if !v.AllowSubjectMismatch && out.Subject != tok.Headers[0].KeyID {
+		return errors.New("token subject does not match the key id")
 	}
 
 	// parse claims into user struct
