@@ -41,8 +41,9 @@ func main() {
 	plugin, err := cert.NewRangerPlugin(cert.ClientConfig{
 		PrivateKey: privateKey,
 		Issuer:     "ranger_guard",
-		Subject:    "ranger_guard_client",
-		Kid:        "1",
+		// the server only accepts a subject that equals the key id
+		Subject: "1",
+		Kid:     "1",
 	})
 	if err != nil {
 		log.Error().Err(err).Msg("could not create signer plugin")

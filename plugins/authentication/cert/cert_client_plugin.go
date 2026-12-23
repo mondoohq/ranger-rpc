@@ -17,6 +17,8 @@ import (
 )
 
 type ClientConfig struct {
+	// Subject is the identity to sign in as. The server rejects the token unless
+	// it equals Kid, see Config.AllowSubjectMismatch.
 	Subject               string
 	Issuer                string
 	Kid                   string

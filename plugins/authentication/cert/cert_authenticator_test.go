@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mondoo.com/ranger-rpc"
+	"go.mondoo.com/ranger-rpc/codes"
 	helloworld "go.mondoo.com/ranger-rpc/examples/rangerguard"
 	"go.mondoo.com/ranger-rpc/plugins/authentication"
 	"go.mondoo.com/ranger-rpc/plugins/authentication/cert"
@@ -21,9 +22,10 @@ import (
 	"go.mondoo.com/ranger-rpc/plugins/authorization/always"
 	"go.mondoo.com/ranger-rpc/plugins/rangerguard"
 	"go.mondoo.com/ranger-rpc/plugins/rangerguard/crypto"
+	"go.mondoo.com/ranger-rpc/status"
 )
 
-func createCertHelloworldServer() (*httptest.Server, *helloworld.Keystore) {
+func createCertHelloworldServer(opts ...func(*cert.Config)) (*httptest.Server, *helloworld.Keystore) {
 	helloHandler := helloworld.NewHelloWorldServer(&helloworld.HelloWorldServerImpl{})
 	// You can use any mux you like - NewHelloWorldServer gives you an http.Handler.
 	mux := http.NewServeMux()
@@ -31,9 +33,13 @@ func createCertHelloworldServer() (*httptest.Server, *helloworld.Keystore) {
 
 	ks := helloworld.NewKeystore()
 	// init auth middleware
-	ca := cert.New(cert.Config{
+	cfg := cert.Config{
 		KeyStore: ks,
-	})
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	ca := cert.New(cfg)
 	authenticators := []authentication.Authenticator{ca}
 	authorizors := []authorization.Authorizor{always.Allow()}
 
@@ -61,7 +67,7 @@ func TestGuardCertAuthentication(t *testing.T) {
 	plugin, err := cert.NewRangerPlugin(cert.ClientConfig{
 		PrivateKey: privateKey,
 		Issuer:     "testissuer",
-		Subject:    "testsubject",
+		Subject:    "1",
 		Kid:        "1",
 	})
 	require.NoError(t, err)
@@ -79,7 +85,7 @@ func TestGuardCertAuthentication(t *testing.T) {
 	// check that guard detects the user
 	tagResp, err := protoClient.Info(context.Background(), &helloworld.Empty{})
 	assert.Nil(t, err, "service returns without error")
-	assert.Equal(t, "testsubject", tagResp.Tags["subject"], "get expected user subject")
+	assert.Equal(t, "1", tagResp.Tags["subject"], "get expected user subject")
 	assert.Equal(t, "testissuer", tagResp.Tags["issuer"], "get expected issuer")
 	assert.Equal(t, "", tagResp.Tags["name"], "get expected user name")
 	assert.Equal(t, "", tagResp.Tags["email"], "get expected user email")
@@ -101,6 +107,65 @@ func TestDenyGuardCertAuthentication(t *testing.T) {
 	data := &helloworld.HelloReq{Subject: "World"}
 	_, err = protoClient.Hello(context.Background(), data)
 	assert.NotNil(t, err, "service returns with error")
+}
+
+// authenticatedSubject calls the server with a token that is signed by the key
+// registered as "1", and returns the subject the server authenticated.
+func authenticatedSubject(t *testing.T, server *httptest.Server, kid string, subject string) (string, error) {
+	t.Helper()
+	privateKey, err := crypto.PrivateKeyFromFile("../../../examples/rangerguard/server/private-key.p8")
+	require.NoError(t, err)
+
+	plugin, err := cert.NewRangerPlugin(cert.ClientConfig{
+		PrivateKey: privateKey,
+		Issuer:     "testissuer",
+		Subject:    subject,
+		Kid:        kid,
+	})
+	require.NoError(t, err)
+
+	client, err := helloworld.NewHelloWorldClient(server.URL+"/hello/", ranger.DefaultHttpClient(), plugin)
+	require.NoError(t, err)
+
+	resp, err := client.Info(context.Background(), &helloworld.Empty{})
+	if err != nil {
+		return "", err
+	}
+	return resp.Tags["subject"], nil
+}
+
+func TestGuardCertSubjectMustMatchKeyID(t *testing.T) {
+	server, ks := createCertHelloworldServer()
+	defer server.Close()
+	require.NoError(t, ks.Load("../../../examples/rangerguard/server/cert.pem"))
+
+	t.Run("accepts the identity that owns the key", func(t *testing.T) {
+		subject, err := authenticatedSubject(t, server, "1", "1")
+		require.NoError(t, err)
+		assert.Equal(t, "1", subject)
+	})
+
+	t.Run("rejects another identity", func(t *testing.T) {
+		subject, err := authenticatedSubject(t, server, "1", "2")
+		assert.Equal(t, codes.Unauthenticated, status.Code(err), "authenticated as %q", subject)
+	})
+
+	t.Run("rejects a token without a subject", func(t *testing.T) {
+		subject, err := authenticatedSubject(t, server, "1", "")
+		assert.Equal(t, codes.Unauthenticated, status.Code(err), "authenticated as %q", subject)
+	})
+}
+
+func TestGuardCertAllowSubjectMismatch(t *testing.T) {
+	server, ks := createCertHelloworldServer(func(cfg *cert.Config) {
+		cfg.AllowSubjectMismatch = true
+	})
+	defer server.Close()
+	require.NoError(t, ks.Load("../../../examples/rangerguard/server/cert.pem"))
+
+	subject, err := authenticatedSubject(t, server, "1", "2")
+	require.NoError(t, err)
+	assert.Equal(t, "2", subject)
 }
 
 // implement fake keystore
